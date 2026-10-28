@@ -248,11 +248,13 @@ const NAMES_URL        = LFORGE_BASE + 'name_dictionary.json';
 const RV_TV_URL        = 'https://hoopsmatic.com/api/rm-tv';
 const DEF_CACHE_URL    = 'https://hoopsmatic.com/api/defense-cache';
 
-const DEF_API_KEY      = 'AIzaSyB9g7c6llswswuZQ2I5y2MwGk6BzYEtHsY';
-const DEF_SHEET_ID     = '1JH2FUBIyQ1zEHzZBxgP8vHBZ7d8EtP5-fSVG3zMgCgg';
-const DEF_URL          = `https://sheets.googleapis.com/v4/spreadsheets/${DEF_SHEET_ID}/values/Defensive_Rankings?key=${DEF_API_KEY}`;
-const POS_SHEET_ID     = '11llk0icQqoi0JwJXat5KO8y2RQeBMN5rS9FhAY56Idc';
-const POS_URL          = `https://sheets.googleapis.com/v4/spreadsheets/${POS_SHEET_ID}/values:batchGet?ranges=Sheet2!S:S&ranges=Sheet2!AG:AG&key=${DEF_API_KEY}`;
+// NO API KEY IN THIS PAGE. Both feeds come through the HoopsMatic Worker, which
+// holds the Sheets key server-side: /api/defense-data is the Defensive_Rankings
+// tab as the Sheets API returns it (allowed from aderoa.github.io), and
+// /api/rm-sl-bio is Sheet2!S:AG as CSV -- S is the player, AG (15th column) the
+// position.
+const DEF_URL          = 'https://hoopsmatic.com/api/defense-data';
+const POS_URL          = 'https://hoopsmatic.com/api/rm-sl-bio';
 
 // =====================================================
 // CONSTANTS — ported verbatim from Lineup Forge's real projectLineup()
@@ -672,15 +674,15 @@ async function loadPositionData() {
   try {
     const res = await fetch(POS_URL);
     if (!res.ok) return {};
-    const data = await res.json();
-    const ranges = data.valueRanges || [];
-    if (ranges.length !== 2) return {};
-    const players = ranges[0].values || [];
-    const positions = ranges[1].values || [];
+    // CSV of Sheet2!S:AG: column 0 is S (player), column 14 is AG (position).
+    // Row 0 is the header, as it was in the two-range read this replaces.
+    const lines = (await res.text()).split(/\r?\n/);
     const result = {};
-    for (let i = 1; i < players.length; i++) {
-      const name = (players[i]?.[0] || '').trim();
-      const pos = (positions[i]?.[0] || '').trim();
+    for (let i = 1; i < lines.length; i++) {
+      if (!lines[i]) continue;
+      const cells = parseCSVLine(lines[i]);
+      const name = (cells[0] || '').trim();
+      const pos = (cells[14] || '').trim();
       if (name && pos) result[name] = pos;
     }
     return result;
