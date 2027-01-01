@@ -367,9 +367,11 @@ const CAREER_GAMES_ESTABLISHED = 250;   // total career GP at which this discoun
 // "substantial season" bar would still incorrectly penalize him).
 const SEASONS_ESTABLISHED = 5;
 
-// How unproven a rookie is (0 = known, 1 = unknown): lottery pick, rest of the first round, everybody else.
+// How unproven a rookie is (0 = known, 1 = unknown), in four even steps: lottery pick, rest of the first round,
+// second round, undrafted.
 function rookieUncertainty(pick) {
-  return pick >= 1 && pick <= 14 ? 0.3 : pick >= 15 && pick <= 30 ? 0.6 : 0.9;
+  if (!pick || pick < 1 || pick > 60) return 1;
+  return pick <= 14 ? 0.25 : pick <= 30 ? 0.5 : 0.75;
 }
 
 function sampleUncertaintyDiscount(quality) {
@@ -2977,7 +2979,7 @@ const TUNE_SCHEMA = [
   { key: 'homeAdvantage', label: 'Home Court Advantage', min: 0, max: 6, step: 0.5,
     desc: 'Point bonus for the home team in the season-simulation win-probability model. 3.0 matches real NBA history (~60% home win rate for evenly-matched teams).' },
   { key: 'rookieDiscountMax', label: 'Rookie Uncertainty (max)', min: 0, max: 6, step: 0.5,
-    desc: 'Largest discount applied to a combo including a true rookie -- smaller for first-round picks, smallest for lottery picks.' },
+    desc: 'Largest discount applied to a combo including a true rookie -- in four even steps: lottery picks, rest of the first round, second round, undrafted (the full discount).' },
   { key: 'sampleDiscountMax', label: 'Thin-Sample Uncertainty (max)', min: 0, max: 6, step: 0.5,
     desc: 'Largest discount applied to a combo including a non-rookie with under ~250 career games -- tapers to zero as career games increase.' },
   { key: 'defToRatFactor', label: 'Defense-out-of-rat365 (0 = watermark fully preserved)', min: 0, max: 1, step: 0.05,
@@ -3511,7 +3513,7 @@ function openDetail(abbr) {
     <div class="section-label">Model Detail</div>
     <div class="note-list">
       <div>Weights come from the real, empirically-measured share of team possessions by lineup usage rank (lineups.db, 2025-26) -- not an assumed split.</div>
-      <div>Uncertainty discount applies to any thin sample: true rookies by draft group (smallest for a lottery pick, larger for the rest of the first round, largest for everybody else), and any player with under ~250 career games scaled by how thin that sample is -- shown inline where it applies.</div>
+      <div>Uncertainty discount applies to any thin sample: true rookies by draft group (smallest for a lottery pick, then the rest of the first round, then the second round, largest for an undrafted player), and any player with under ~250 career games scaled by how thin that sample is -- shown inline where it applies.</div>
       <div>All 20 combos are shrunk 50% toward the mean of all 243 candidates, correcting for the fact that the top result from a large search tends to overstate true quality (validated against real ground-truth lineup data).</div>
       <div>Defense source: ${Object.keys(DEFENSE).length ? 'live DEF_SCORE where available' : 'box-score approximation (defense-cache empty)'}</div>
     </div>
