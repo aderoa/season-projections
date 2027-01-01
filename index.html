@@ -245,21 +245,14 @@ const PLAYER_DB_URL    = LFORGE_BASE + 'player_stats.db.gz';
 const COEFS_URL        = LFORGE_BASE + 'fit_coefficients.json';
 const NAMES_URL        = LFORGE_BASE + 'name_dictionary.json';
 
-const RV_TV_URL        = 'https://hoopsmatic.com/api/rm-tv';
-const DEF_CACHE_URL    = 'https://hoopsmatic.com/api/defense-cache';
-
-// NO API KEY IN THIS PAGE. Both feeds come through the HoopsMatic Worker, which
-// holds the Sheets key server-side: /api/defense-data is the Defensive_Rankings
-// tab as the Sheets API returns it (allowed from aderoa.github.io), and
-// /api/rm-sl-bio is Sheet2!S:AG as CSV -- S is the player, AG (15th column) the
-// position.
-const DEF_URL          = 'https://hoopsmatic.com/api/defense-data';
-const POS_URL          = 'https://hoopsmatic.com/api/rm-sl-bio';
+// The finished numbers, one row per player: projection rating, 365-day rating, age, rookie or not, draft pick,
+// career games and seasons, defensive grade (DEF_SCORE) and position. Worked out on hoopsmatic.com's server, with
+// ages as of July 25, 2026 and 2025-26 as the current season. This page no longer calculates a rating.
+const RATINGS_URL      = 'https://hoopsmatic.com/api/season-ratings';
 
 // =====================================================
 // CONSTANTS — ported verbatim from Lineup Forge's real projectLineup()
-// and RealValue's real age-multiplier logic. Every constant here was
-// pulled directly from the deployed source, not re-derived.
+// (pulled directly from the deployed source, not re-derived).
 // =====================================================
 const USG_HIGH = 0.25, SHOOT_OK = 0.35, SHOOT_MIN_3PA = 2.0;
 const AST_HIGH = 0.20, REB_HIGH = 0.10, BLK_HIGH = 1.0;
@@ -320,60 +313,19 @@ let preLightModeSettings = { ...DEFAULT_SETTINGS };
 let SETTINGS = { ...DEFAULT_SETTINGS };
 for (const key of LIGHT_MODE_ZEROED_KEYS) SETTINGS[key] = 0;
 
-const BOOST_GP_FULL = 40, BOOST_GP_NONE = 50;
 const COMP_BLK = 5, COMP_STL = 5, COMP_DREB = 40;
 const RECENCY_DECAY = 0.65;
 const MIN_SEASON_GP = 5;
-// Calibrated by regressing real current-season rat365 against real PIE
-// AND box-score defense composite for 397 players (GP>=20, 2025-26) --
-// replacing the original rough single-variable estimate. R^2=0.557,
-// barely above PIE-alone's 0.542 -- the honest ceiling for this proxy.
-// The remaining ~44% of variance likely reflects tracking-based
-// defensive data (deflections, contested shots, positioning) that
-// exists in the live Defensive_Rankings sheet for the CURRENT season
-// but has no equivalent anywhere in this pipeline for historical
-// seasons. Included the defense term anyway since it's a small, real,
-// validated improvement, not because it closes the gap.
-const PIE_COEF = 1.1363, PIE_DEF_COEF = 0.2091, PIE_INTERCEPT = -6.2030, PIE_DERIVED_CAP = 35;
 const TOTAL_USG_TARGET = 1.0;
 const USG_TS_SLOPE = -0.6, TS_EFFICIENCY_FACTOR = 0.03;
 const CURRENT_SEASON = '2025-26';
 
-// RealValue's exact age-multiplier constants. Lineup Forge has NO age
-// mechanism of its own (confirmed by reading its source directly) --
-// this is layered on top of the watermark separately, same as the
-// validated Haliburton/Lillard test earlier in this build.
-const AGE_MAX_BONUS = 0.85, OLD_THRESHOLD = 35, OLD_PENALTY_PER_YEAR = 0.03, OLD_FLOOR = 0.50;
-const MAX_DEV_YOUNG = 8, YOUTH_EXP_DECAY = 0.45, YOUTH_EXP_FLOOR = 0.30;
-
-// Rookie handling: no NBA track record exists to compute a watermark from.
-// "Neutral" here refers specifically to the Layer-2 dimensional buckets
-// (n_high_usg, n_shooters, n_rim_protect, n_playmakers, n_rebounders) and
-// viability checks -- rookies are excluded from those since there's no
-// real stat profile to classify them by, so they don't get assumed to be
-// a shooter/playmaker/etc. that skews team balance one way or another.
-// That's separate from their rating: draft position and age SHOULD drive
-// real, meaningful differences in value (a #1 pick should rate clearly
-// above a #59 pick), matching RealValue's own calcPotentialBonus logic --
-// same exponential-decay shape (draft position AND age, not draft
-// position alone), same real constants, ported directly from its source
-// rather than reinvented. Scale calibrated against Cooper Flagg, the
-// actual 2025 #1 overall pick, who already has real current-season data
-// (rat365=12.28 at age 19.6) -- MAX_ROOKIE_RATING is set so pick #1 at
-// the youngest realistic draft age reproduces that real value.
-const ROOKIE_DRAFT_DECAY = 0.05;   // RealValue's DRAFT_DECAY
-const ROOKIE_AGE_DECAY = 0.5;      // RealValue's AGE_DECAY
-const ROOKIE_MIN_AGE = 19.3;       // RealValue's MIN_ROOKIE_AGE
-const MAX_ROOKIE_RATING = 14.0;    // calibrated against Cooper Flagg's real rat365
-
-// Direct combo-level uncertainty discount, scaled inversely by draft
-// position: a true consensus #1 pick is a far more known quantity than
+// Direct combo-level uncertainty discount, by draft group: a true
+// consensus #1 pick is a far more known quantity than
 // a #45 pick, even though both are equally unproven at the NBA level --
 // so even the best picks get a small, real discount (never zero), while
-// later picks get a substantially larger one. Uses the same exponential
-// shape as rookieRating's draftFactor, inverted, so the scale is
-// consistent with how draft position already affects rating elsewhere.
-const ROOKIE_DISCOUNT_MIN = 0.5;  // applied even to a #1 overall pick -- fixed floor, not adjustable
+// later picks get a substantially larger one (rookieUncertainty).
+const ROOKIE_DISCOUNT_MIN = 0.5;  // the floor for any rookie, not adjustable
 
 // Regression-to-the-mean shrinkage retention (see generateAndRankCombos
 // for the full rationale). Now sourced from SETTINGS.shrinkageRetention
@@ -415,13 +367,18 @@ const CAREER_GAMES_ESTABLISHED = 250;   // total career GP at which this discoun
 // "substantial season" bar would still incorrectly penalize him).
 const SEASONS_ESTABLISHED = 5;
 
+// How unproven a rookie is (0 = known, 1 = unknown), in four even steps: lottery pick, rest of the first round,
+// second round, undrafted.
+function rookieUncertainty(pick) {
+  if (!pick || pick < 1 || pick > 60) return 1;
+  return pick <= 14 ? 0.25 : pick <= 30 ? 0.5 : 0.75;
+}
+
 function sampleUncertaintyDiscount(quality) {
   let total = 0;
   for (const q of quality) {
     if (q.isRookie) {
-      const dp = q.draftPos && q.draftPos >= 1 && q.draftPos <= 60 ? q.draftPos : 60;
-      const draftFactor = Math.exp(-ROOKIE_DRAFT_DECAY * (dp - 1));
-      const uncertaintyFactor = 1 - draftFactor; // 0 at pick 1, ->1 at pick 60
+      const uncertaintyFactor = rookieUncertainty(q.draftPos);
       total += ROOKIE_DISCOUNT_MIN + (SETTINGS.rookieDiscountMax - ROOKIE_DISCOUNT_MIN) * uncertaintyFactor;
     } else {
       const gp = q.totalCareerGP || 0;
@@ -544,21 +501,9 @@ async function loadInjuries() {
     INJURY_STATUS = {};
   }
 }
-const TODAY = new Date('2026-07-25'); // matches this session's live-data snapshots
 
 let playerDb = null, coefs = null, NAME_DICT = {}, POSITIONS = {}, DEFENSE = {};
-let LIVE_RATINGS = {}; // HH name -> {rat365, birthday, draftPos}
-let HISTORICAL_RAT_BY_PLAYER = {}; // lowercase NBA name -> [{year, totalRat, games}, ...]
-// Real historical Total RAT per season, read directly from the same
-// rm-tv sheet fetch's history blocks (columns G-J) -- NOT derived from
-// PIE. This data was already being parsed (parseRmTv below) but never
-// actually wired into the watermark computation, which fell back to a
-// PIE-based approximation instead. Confirmed directly this was a real
-// gap: Tyrese Haliburton (0 games this season, missed to injury) came
-// out to a "solid starter" 13.36 from the PIE approximation despite
-// being a real top-13 player -- PIE structurally undervalues pass-first
-// playmakers. Real Total RAT data doesn't have this problem since it's
-// the actual computed rating, not a box-score reconstruction of it.
+let LIVE_RATINGS = {}; // HH name -> the row from RATINGS_URL as {rating, rating365, age, rookie, pick, games, seasons, defense, position}
 let PREDICTIONS = null;
 
 // =====================================================
@@ -574,262 +519,22 @@ async function fetchDb(url) {
   return await r.arrayBuffer();
 }
 
-// Parses rm-tv's CSV. Two independent logical tables share the same rows:
-// columns 0-4 are the current roster (TEAM, PLAYER, RAT365, SALARY,
-// BIRTHDAY); columns 6-9 are an UNRELATED historical stream (YEAR, PLAYER,
-// TOTAL_RAT, G) -- one record per row, not tied to that row's own player.
-// Column 19 is EXP, column 20 is DRAFT position. This dual-table shape
-// was reverse-engineered directly from RealValue's own parsing code.
-function parseCSVLine(line) {
-  const out = []; let cur = '', inQ = false;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (inQ) {
-      if (c === '"' && line[i+1] === '"') { cur += '"'; i++; }
-      else if (c === '"') inQ = false;
-      else cur += c;
-    } else {
-      if (c === '"') inQ = true;
-      else if (c === ',') { out.push(cur); cur = ''; }
-      else cur += c;
-    }
-  }
-  out.push(cur);
-  return out;
-}
-
-function parseRmTv(text) {
-  const lines = text.split(/\r?\n/).filter(l => l.trim());
-  const roster = {};      // HH name -> {rat365, birthday, draftPos, team}
-  const historical = [];  // {year, player, totalRat, games}
-  for (let i = 1; i < lines.length; i++) {
-    const row = parseCSVLine(lines[i]);
-    if (row[0] && row[1]) {
-      roster[row[1].trim()] = {
-        rat365: parseFloat(row[2]) || 0,
-        birthday: row[4] || '',
-        draftPos: parseInt(row[20]) || null,
-        team: row[0].trim(),
-      };
-    }
-    if (row[6] && row[7]) {
-      const g = parseInt(row[9]) || 0;
-      if (g > 0) historical.push({ year: row[6], player: row[7].trim(), totalRat: parseFloat((row[8]||'0').replace(/,/g,'')) || 0, games: g });
-    }
-  }
-  return { roster, historical };
-}
-
-async function loadDefenseData() {
-  // defense-cache's API returns {name: SC_MPG}, NOT DEF_SCORE -- a
-  // completely different, much smaller scale (SC_MPG is typically
-  // 0.3-1.0; DEF_SCORE is typically 10-20). Feeding SC_MPG into a
-  // formula calibrated for DEF_SCORE's scale produces a nearly
-  // identical, deflated defensive contribution for almost every player
-  // (confirmed directly: -1.70/-1.71/-1.72 across an entire lineup,
-  // since SC_MPG's tiny spread barely moves the result). Going straight
-  // to the direct Sheets API fetch instead, which returns the real
-  // DEF_SCORE column on the correct scale -- already validated earlier
-  // this session against real, current data.
-  try {
-    const res = await fetch(DEF_URL);
-    if (!res.ok) return {};
-    const data = await res.json();
-    const rows = data.values || [];
-    let headerIdx = -1;
-    for (let i = 0; i < Math.min(rows.length, 5); i++) {
-      const u = (rows[i][0] || '').toUpperCase();
-      if (u === 'PLAYER') { headerIdx = i; break; }
-    }
-    if (headerIdx === -1) return {};
-    const headers = rows[headerIdx];
-    const idx = {};
-    headers.forEach((h, i) => { idx[(h||'').trim().toUpperCase()] = i; });
-    if (idx.PLAYER === undefined || idx.DEF_SCORE === undefined) return {};
-    const result = {};
-    const resultGP = {};  // tracks GP per name so a short-window duplicate row can't silently overwrite the season-long one
-    for (let i = headerIdx + 1; i < rows.length; i++) {
-      const row = rows[i];
-      const name = (row[idx.PLAYER] || '').trim();
-      const score = parseFloat(row[idx.DEF_SCORE]);
-      const gp = idx.GP !== undefined ? (parseFloat(row[idx.GP]) || 0) : 0;
-      if (!name || isNaN(score)) continue;
-      // The sheet contains two rows per player -- a full-season row and a
-      // separate short recent-form window (GP=7 in one observed case) that
-      // shares the same name. Without this check, whichever row happened
-      // to appear later in the sheet would silently overwrite the correct
-      // one -- confirmed directly: every OKC player's season-long DEF_SCORE
-      // (e.g. SGA's real 23.45) was being replaced by their 7-game window
-      // value (16.17) purely because of row order, not a parsing error.
-      if (!(name in result) || gp > resultGP[name]) {
-        result[name] = { def_score: score };
-        resultGP[name] = gp;
-      }
-    }
-    return result;
-  } catch (e) { console.warn('loadDefenseData failed:', e); return {}; }
-}
-
-async function loadPositionData() {
-  try {
-    const res = await fetch(POS_URL);
-    if (!res.ok) return {};
-    // CSV of Sheet2!S:AG: column 0 is S (player), column 14 is AG (position).
-    // Row 0 is the header, as it was in the two-range read this replaces.
-    const lines = (await res.text()).split(/\r?\n/);
-    const result = {};
-    for (let i = 1; i < lines.length; i++) {
-      if (!lines[i]) continue;
-      const cells = parseCSVLine(lines[i]);
-      const name = (cells[0] || '').trim();
-      const pos = (cells[14] || '').trim();
-      if (name && pos) result[name] = pos;
-    }
-    return result;
-  } catch (e) { return {}; }
+async function loadRatings() {
+  const r = await fetch(RATINGS_URL);
+  if (!r.ok) throw new Error(`HTTP ${r.status} fetching the ratings`);
+  const { cols, rows } = await r.json();
+  return Object.fromEntries(rows.map(row => [row[0], Object.fromEntries(cols.map((c, i) => [c, row[i]]))]));
 }
 
 // =====================================================
-// QUALITY COMPUTATION — faithful port of Lineup Forge's
-// computeWeightedRat365 / getQuality, with RealValue's ageMult layered
-// on top (Lineup Forge has no age mechanism of its own).
+// PLAYER QUALITY — the finished rating (RATINGS_URL) and, for defense,
+// the live grade or Lineup Forge's box-score fallback.
 // =====================================================
 function seasonStartYear(s) { return parseInt(String(s).slice(0,4), 10); }
-function pieToRat365(pie, boxDef) { const p = pie*100; return Math.min(PIE_DERIVED_CAP, Math.max(0, PIE_COEF*p + PIE_DEF_COEF*(boxDef||0) + PIE_INTERCEPT)); }
-function boostFraction(gp) {
-  if (gp >= BOOST_GP_NONE) return 0;
-  if (gp <= BOOST_GP_FULL) return 1;
-  return (BOOST_GP_NONE - gp) / (BOOST_GP_NONE - BOOST_GP_FULL);
-}
-function ageFromBirthday(bday) {
-  if (!bday) return null;
-  const parts = bday.split('/');
-  if (parts.length !== 3) return null;
-  const d = new Date(+parts[2], +parts[0]-1, +parts[1]);
-  return (TODAY - d) / (365.25 * 864e5);
-}
-function ageMult(age, avgAge, expYears) {
-  if (age === null) return 1.0;
-  if (age < avgAge) {
-    const yf = YOUTH_EXP_FLOOR + (1-YOUTH_EXP_FLOOR) * Math.exp(-YOUTH_EXP_DECAY*expYears);
-    return 1.0 + AGE_MAX_BONUS * yf * (avgAge - age) / MAX_DEV_YOUNG;
-  } else if (age >= OLD_THRESHOLD) {
-    return Math.max(OLD_FLOOR, 1.0 - OLD_PENALTY_PER_YEAR*(age-OLD_THRESHOLD));
-  }
-  return 1.0;
-}
-
-let AVG_AGE = 28.4; // recomputed from live data once loaded
-
 function nbaToHH(nbaName) { return NAME_DICT[nbaName] || nbaName; }
 function hhToNba(hhName) {
   for (const [k,v] of Object.entries(NAME_DICT)) if (v === hhName) return k;
   return hhName;
-}
-
-// Strips diacritics and lowercases, for matching player names across the
-// rm-tv sheet's two independent blocks (roster vs historical), which may
-// not spell accented names consistently -- confirmed directly: Luka
-// Doncic (whose surname carries a haček -- Dončić) was returning zero
-// historical records and getting flagged as a rookie with a near-floor
-// rating, despite being a well-established superstar. NFD normalization
-// decomposes accented characters into base letter + combining accent
-// mark, then strips the combining marks, leaving plain ASCII on both
-// sides regardless of which spelling either block happens to use.
-function normalizeName(name) {
-  return (name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-}
-
-// Real watermark computation, ported directly from RealValue's own
-// logic (see globalratingplus reference) -- using real historical Total
-// RAT data from the rm-tv sheet's history blocks, not a PIE-based
-// reconstruction. RAT_RECENCY_DECAY=0.6 (not the 0.65 used elsewhere in
-// this file for the separate defense fallback) matches RealValue's own
-// SEASON_WEIGHT exactly: 1.0, 0.6, 0.36, 0.216, 0.1296 for the current
-// season back through four years prior.
-const RAT_RECENCY_DECAY = 0.6;
-const RAT_EXPECTED_GAMES = 82;
-const GAMES_BETA = 0.8;
-const GAMES_MAX_MULT = 2.5;
-const GAMES_MIN_PCT = 0.25;
-const GP_AGE_THRESHOLD = 28; // age at which the games-correction starts fading
-const GP_AGE_DECAY = 0.12;
-
-// Corrects a season's per-game RAT for how few games were actually
-// played -- a player who played 20 of 82 games at a high per-game rate
-// gets some credit for that pace, capped and age-faded so this doesn't
-// overcorrect for older players who are more likely genuinely declining
-// rather than just unlucky with injuries.
-function gpCorr(rawPerGame, expected, actual, playerAge) {
-  const pct = actual / expected;
-  if (pct < GAMES_MIN_PCT) return rawPerGame;
-  const rawMult = Math.max(1.0, Math.min(GAMES_MAX_MULT, Math.pow(expected / actual, GAMES_BETA)));
-  if (playerAge !== null && playerAge > GP_AGE_THRESHOLD) {
-    const fade = Math.exp(-GP_AGE_DECAY * (playerAge - GP_AGE_THRESHOLD));
-    const boost = (rawMult - 1.0) * fade;
-    return rawPerGame * (1.0 + boost);
-  }
-  return rawPerGame * rawMult;
-}
-
-function computeWeightedRat365(hhName) {
-  const nbaName = hhToNba(hhName);
-  const live = LIVE_RATINGS[hhName];
-  const currentRat365 = live ? live.rat365 : null;
-  const age = live ? ageFromBirthday(live.birthday) : null;
-
-  const hist = HISTORICAL_RAT_BY_PLAYER[normalizeName(nbaName)] || [];
-  // TRUE rookies (zero historical record, ever) must return null here --
-  // a live rat365 of 0 for someone who hasn't played isn't a real signal
-  // (see the isRookieFlag logic downstream, which depends on this).
-  // A player with substantial LIVE production but zero historical
-  // records is a red flag for a remaining name-matching gap (this is
-  // exactly the pattern that caught Luka Doncic before the diacritics
-  // fix -- an established player silently falling through to the rookie
-  // path), so this is flagged loudly rather than silently misclassifying
-  // someone as a rookie again.
-  if (!hist.length) {
-    if (currentRat365 !== null && currentRat365 > 5) {
-      console.warn(`[Watermark] ${hhName} (NBA name: ${nbaName}) has live rat365=${currentRat365} but zero historical records -- likely a name-matching gap, not a true rookie. Check for spelling/diacritics differences between the roster and historical blocks.`);
-    }
-    return null;
-  }
-
-  const curYear = seasonStartYear(CURRENT_SEASON);
-  let num = 0, den = 0, priorNum = 0, priorDen = 0, curGP = 0;
-  for (const h of hist) {
-    const yd = curYear - seasonStartYear(h.year);
-    if (yd < 0 || h.games <= 0) continue;
-    const w = Math.pow(RAT_RECENCY_DECAY, yd);
-    let perGame = h.totalRat / h.games;
-    perGame = gpCorr(perGame, RAT_EXPECTED_GAMES, h.games, age);
-    num += perGame * w * h.games;
-    den += w * h.games;
-    if (h.year !== CURRENT_SEASON) {
-      priorNum += perGame * w * h.games;
-      priorDen += w * h.games;
-    } else {
-      curGP = h.games;
-    }
-  }
-  const totalCareerGP = hist.reduce((s,h) => s + h.games, 0);
-  if (den === 0) return currentRat365 !== null ? { effective: currentRat365, currentGP: 0, totalCareerGP, totalCareerSeasons: hist.length } : null;
-
-  const fullWM = num / den;
-  const priorWM = priorDen > 0 ? priorNum / priorDen : fullWM;
-  // Injury protection: only kicks in for drops > 5% (filters out normal
-  // season-to-season variance), and even then the boost toward priorWM
-  // is modest and graduated by how severe the drop is -- not a full
-  // reversion, since some of a down season could be genuine decline.
-  let effective;
-  if (priorDen > 0 && fullWM < priorWM * 0.95) {
-    const dropPct = 1 - (fullWM / priorWM);
-    const boost = dropPct > 0.20 ? 1.0 + dropPct * 0.12 : 1.0;
-    effective = priorWM * boost;
-  } else {
-    effective = fullWM;
-  }
-  return { effective, blended: fullWM, currentRat365, currentGP: curGP, totalCareerGP, totalCareerSeasons: hist.length };
 }
 
 function boxScoreDefComposite(blk, stl, drebPct) { return COMP_BLK*(blk||0) + COMP_STL*(stl||0) + COMP_DREB*(drebPct||0); }
@@ -901,26 +606,6 @@ function _computeStats2526(hhName) {
     statsSeason: row.SEASON, usedFallback };
 }
 
-// Rookie handling: neutral value from age + draft position, and (in
-// project_lineup) excluded from every Layer-2 dimensional bucket --
-// no real stat profile exists to classify them by.
-// Ported directly from RealValue's calcPotentialBonus: exponential decay
-// by BOTH draft position and age (not draft position alone -- a #1 pick
-// who's already 24 gets meaningfully less credit than one who's 19).
-// This IS the rookie's full value estimate, not a bonus layered on top
-// of something else -- a true rookie has no established watermark for
-// ageMult to apply to, so this replaces that mechanism entirely for
-// rookies rather than stacking with it (RealValue's own potential bonus
-// is additive on top of a near-zero base for the same reason).
-function rookieRating(draftPos, age) {
-  if (age === null || age === undefined || !draftPos || draftPos < 1 || draftPos > 60) {
-    return 2.0; // undrafted or unknown -- replacement-level floor
-  }
-  const draftFactor = Math.exp(-ROOKIE_DRAFT_DECAY * (draftPos - 1));
-  const ageFactor = Math.exp(-ROOKIE_AGE_DECAY * Math.max(0, age - ROOKIE_MIN_AGE));
-  return Math.max(2.0, MAX_ROOKIE_RATING * draftFactor * ageFactor);
-}
-
 const _qualityCache = {}, _defenseCache2 = {}, _statsCache = {};
 
 function getQuality(hhName) {
@@ -931,36 +616,10 @@ function getQuality(hhName) {
 }
 
 function _computeQuality(hhName) {
-  const w = computeWeightedRat365(hhName);
-  const live = LIVE_RATINGS[hhName];
-  const isRookie = !w && live; // has a live roster entry but zero NBA history
-  const bday = live ? live.birthday : null;
-  const age = ageFromBirthday(bday);
-  let rawRat365, isRookieFlag = false;
-  if (w) {
-    rawRat365 = w.effective;
-  } else if (isRookie) {
-    rawRat365 = rookieRating(live.draftPos, age);
-    isRookieFlag = true;
-  } else {
-    return null;
-  }
-  let rat365 = rawRat365;
-  let am = 1.0;
-  if (age !== null && !isRookieFlag) {
-    // Rookies are intentionally excluded here: rookieRating already has
-    // its own age-decay term (matching RealValue's calcPotentialBonus
-    // design, where the age factor is part of the potential-bonus
-    // calculation itself, not a separate multiplier layered on top).
-    // Applying ageMult here too would double-count age for rookies.
-    const expYears = Math.max(1, Math.floor(age - 19));
-    am = ageMult(age, AVG_AGE, expYears);
-    rat365 = rawRat365 * am;
-  }
-  return { hh_name: hhName, rat365, age, ageMult: am, rawWatermark: rawRat365, isRookie: isRookieFlag,
-    draftPos: isRookieFlag ? live.draftPos : null,
-    totalCareerGP: isRookieFlag ? 0 : (w.totalCareerGP || 0),
-    totalCareerSeasons: isRookieFlag ? 0 : (w.totalCareerSeasons || 0) };
+  const p = LIVE_RATINGS[hhName];
+  if (!p) return null;
+  return { hh_name: hhName, rat365: p.rating, age: p.age, isRookie: !!p.rookie, draftPos: p.pick,
+    totalCareerGP: p.games, totalCareerSeasons: p.seasons };
 }
 
 function getDefenseQuality(hhName) {
@@ -1063,12 +722,12 @@ let LEAGUE_AVG_PROFILE = null;
 function buildRatingTierPopulation() {
   const pop = [];
   for (const [name, live] of Object.entries(LIVE_RATINGS)) {
-    if (!live.rat365 || live.rat365 <= 0) continue;
+    if (!live.rating365 || live.rating365 <= 0) continue;
     const stats = getStats2526(name);
     if (!stats) continue;
     const defQ = getDefenseQuality(name);
     pop.push({
-      rat365: live.rat365,
+      rat365: live.rating365,
       usg: stats.usg, ast_pct: stats.ast_pct, reb_pct: stats.reb_pct,
       fg3p: stats.fg3p, fg3a: stats.fg3a, blk: stats.blk,
       def_score: defQ ? defQ.def_score : null,
@@ -2778,14 +2437,12 @@ async function boot() {
     const SQL = await initSqlJs({ locateFile: f => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/${f}` });
 
     setStatus('Fetching live data (Depth Charts, RealValue, Lineup Forge)...');
-    const [playerBuf, coefsJson, namesJson, predJson, rmTvText, defenseData, positionData] = await Promise.all([
+    const [playerBuf, coefsJson, namesJson, predJson, ratings] = await Promise.all([
       fetchDb(PLAYER_DB_URL),
       fetch(COEFS_URL).then(r => r.json()),
       fetch(NAMES_URL).then(r => r.ok ? r.json() : {}).catch(() => ({})),
       loadPredictions(),
-      fetch(RV_TV_URL).then(r => r.text()),
-      loadDefenseData(),
-      loadPositionData(),
+      loadRatings(),
     ]);
 
     playerDb = new SQL.Database(new Uint8Array(playerBuf));
@@ -2796,42 +2453,12 @@ async function boot() {
       document.getElementById('errorBox').style.display = 'block';
       document.getElementById('errorBox').innerHTML = `<div class="error-msg" style="border-color:#fde68a;background:#fffbeb;color:#92400e;"><strong>Note:</strong> predictions.json hasn't been generated yet, so starters were derived directly from order.json instead (same result, just a live fallback). It'll switch to the faster predictions.json automatically the next time an edit is made in Depth Charts.</div>`;
     }
-    DEFENSE = defenseData || {};
-    POSITIONS = positionData || {};
-
-    const parsed = parseRmTv(rmTvText);
-    LIVE_RATINGS = parsed.roster;
-
-    // Build alias groups from the curated name_dictionary.json (NAME_DICT)
-    // rather than relying on diacritics-stripping alone -- confirmed this
-    // project already has the exact fix needed for cases like this (e.g.
-    // 'Luka Dončić' -> 'Luka Doncic'), and it also covers mismatches that
-    // aren't just accent marks (e.g. 'Marvin Bagley III' -> 'Marvin
-    // Bagley', a suffix difference normalizeName() alone wouldn't catch).
-    // Each historical record gets stored under every known alias for that
-    // identity, so a lookup succeeds regardless of which spelling variant
-    // either side of the pipeline happens to use.
-    const nameAliasGroups = {}; // normalized name -> array of all normalized aliases sharing that identity
-    for (const [nbaN, hhN] of Object.entries(NAME_DICT)) {
-      const a = normalizeName(nbaN), b = normalizeName(hhN);
-      if (a === b) continue; // no alias needed when both sides already match
-      const existing = nameAliasGroups[a] || nameAliasGroups[b] || [];
-      const group = [...new Set([...existing, a, b])];
-      for (const alias of group) nameAliasGroups[alias] = group;
+    LIVE_RATINGS = ratings;
+    DEFENSE = {}; POSITIONS = {};
+    for (const [name, p] of Object.entries(ratings)) {
+      if (p.defense !== null) DEFENSE[name] = { def_score: p.defense };
+      if (p.position) POSITIONS[name] = p.position;
     }
-
-    HISTORICAL_RAT_BY_PLAYER = {};
-    for (const h of parsed.historical) {
-      const k = normalizeName(h.player);
-      const aliases = nameAliasGroups[k] || [k];
-      for (const alias of aliases) {
-        if (!HISTORICAL_RAT_BY_PLAYER[alias]) HISTORICAL_RAT_BY_PLAYER[alias] = [];
-        HISTORICAL_RAT_BY_PLAYER[alias].push(h);
-      }
-    }
-
-    const ages = Object.values(LIVE_RATINGS).map(p => ageFromBirthday(p.birthday)).filter(a => a !== null);
-    if (ages.length) AVG_AGE = ages.reduce((a,b)=>a+b,0) / ages.length;
 
     setStatus('Building rating-tier population for rookie fit...');
     RATING_TIER_POPULATION = buildRatingTierPopulation();
@@ -3352,7 +2979,7 @@ const TUNE_SCHEMA = [
   { key: 'homeAdvantage', label: 'Home Court Advantage', min: 0, max: 6, step: 0.5,
     desc: 'Point bonus for the home team in the season-simulation win-probability model. 3.0 matches real NBA history (~60% home win rate for evenly-matched teams).' },
   { key: 'rookieDiscountMax', label: 'Rookie Uncertainty (max)', min: 0, max: 6, step: 0.5,
-    desc: 'Largest discount applied to a combo including a true rookie -- scaled down for higher draft picks, this is the ceiling for the latest picks.' },
+    desc: 'Largest discount applied to a combo including a true rookie -- in four even steps: lottery picks, rest of the first round, second round, undrafted (the full discount).' },
   { key: 'sampleDiscountMax', label: 'Thin-Sample Uncertainty (max)', min: 0, max: 6, step: 0.5,
     desc: 'Largest discount applied to a combo including a non-rookie with under ~250 career games -- tapers to zero as career games increase.' },
   { key: 'defToRatFactor', label: 'Defense-out-of-rat365 (0 = watermark fully preserved)', min: 0, max: 1, step: 0.05,
@@ -3886,7 +3513,7 @@ function openDetail(abbr) {
     <div class="section-label">Model Detail</div>
     <div class="note-list">
       <div>Weights come from the real, empirically-measured share of team possessions by lineup usage rank (lineups.db, 2025-26) -- not an assumed split.</div>
-      <div>Uncertainty discount applies to any thin sample: true rookies scaled by draft position (−0.5 for a #1 pick up to −3.5 for late picks), and any player with under ~250 career games scaled by how thin that sample is -- shown inline where it applies.</div>
+      <div>Uncertainty discount applies to any thin sample: true rookies by draft group (smallest for a lottery pick, then the rest of the first round, then the second round, largest for an undrafted player), and any player with under ~250 career games scaled by how thin that sample is -- shown inline where it applies.</div>
       <div>All 20 combos are shrunk 50% toward the mean of all 243 candidates, correcting for the fact that the top result from a large search tends to overstate true quality (validated against real ground-truth lineup data).</div>
       <div>Defense source: ${Object.keys(DEFENSE).length ? 'live DEF_SCORE where available' : 'box-score approximation (defense-cache empty)'}</div>
     </div>
